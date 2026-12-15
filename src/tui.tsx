@@ -169,14 +169,13 @@ function BigMetric(props: {
   width: number
 }) {
   const ctx = usePlugin()
-  const sparkWidth = Math.max(10, props.width - 45)
   return (
     <box flexDirection="column">
       <box flexDirection="row">
         <text fg="#7a7f8a">{props.label.padEnd(6)}</text>
         <text fg={severityColor(props.pct)}>{bar(props.pct, 16)}</text>
         <text fg={ctx.theme.text.base}> {props.value.padEnd(14)}</text>
-        <text fg={severityColor(props.pct)}>{sparkline(props.hist, sparkWidth)}</text>
+        <text fg={severityColor(props.pct)}>{sparkline(props.hist, Math.max(10, props.width - 45))}</text>
       </box>
     </box>
   )
@@ -316,10 +315,12 @@ export default Plugin.define({
     void settings
 
     const stopPolling = startPolling(
-      (snap) => {
+      (snap, primary) => {
         updateState((draft) => {
           draft.snap = snap
-          pushHist(draft, snap)
+          // Auxiliary merges (ioreg/ps/sysctl) re-emit current values; only
+          // primary samples advance the sparkline history.
+          if (primary) pushHist(draft, snap)
         })
       },
       { intervalMs },

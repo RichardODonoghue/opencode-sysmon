@@ -27,7 +27,9 @@ export interface PollerOptions {
   platform?: string
 }
 
-type Emit = (snap: Snapshot) => void
+/** `primary` marks a fresh headline sample (macmon line / procfs or fallback tick),
+ * as opposed to an auxiliary merge (ioreg/ps/sysctl). History pushes only on primary. */
+type Emit = (snap: Snapshot, primary: boolean) => void
 
 function executable(name: string, extraDirs: string[] = []): string | undefined {
   const dirs = [
@@ -71,16 +73,17 @@ export function startPolling(onSnapshot: Emit, opts: PollerOptions = {}): () => 
   const intervalMs = Math.max(500, opts.intervalMs ?? 1500)
   const cleanups: Array<() => void> = []
   let stopped = false
-  const emit = (s: Snapshot) => {
-    if (!stopped) onSnapshot(s)
+  const emit: Emit = (s, primary) => {
+    if (!stopped) onSnapshot(s, primary)
   }
+  const isStopped = () => stopped
 
   if (platform === "darwin") {
-    startDarwin(emit, intervalMs, (fn) => cleanups.push(fn))
+    startDarwin(emit, isStopped, intervalMs, (fn) => cleanups.push(fn))
   } else if (platform === "linux") {
     startLinux(emit, intervalMs, (fn) => cleanups.push(fn))
   } else {
-    emit({ ...emptySnapshot("unsupported"), error: `Unsupported platform: ${platform}` })
+    emit({ ...emptySnapshot("unsupported"), error: `Unsupported platform: ${platform}` }, false)
   }
 
   return () => {
@@ -95,16 +98,21 @@ export function startPolling(onSnapshot: Emit, opts: PollerOptions = {}): () => 
   }
 }
 
-function startDarwin(emit: Emit, intervalMs: number, addCleanup: (fn: () => void) => void) {
+function startDarwin(
+  emit: Emit,
+  isStopped: () => boolean,
+  intervalMs: number,
+  addCleanup: (fn: () => void) => void,
+) {
   let latest: Snapshot = emptySnapshot("macmon")
-  const merge = (patch: Partial<Snapshot>) => {
+  const merge = (patch: Partial<Snapshot>, primary = false) => {
     latest = mergeSnapshot(latest, patch)
-    emit(latest)
+    emit(latest, primary)
   }
 
   // GPU memory/util from ioreg, refreshed alongside macmon (cheap enough at 1-2s).
-  // While macmon is live its windowed GPU ratio wins; ioreg only adds GPU memory.
-  let macmonLive = false
+  // When macmon is spawned its windowed GPU ratio wins; ioreg only adds GPU memory.
+  let macmonSpawned = false
   let gpuBusy = false
   const pollGpu = () => {
     if (gpuBusy) return
@@ -117,7 +125,7 @@ function startDarwin(emit: Emit, intervalMs: number, addCleanup: (fn: () => void
     execFileText(ioreg, ["-r", "-c", "IOAccelerator", "-d", "1"], 6000)
       .then((text) => {
         const patch = parseIoregGpu(text)
-        if (macmonLive) delete patch.gpuPct
+        if (macmonSpawned) delete patch.gpuPct
         merge(patch)
       })
       .catch(() => {})
@@ -147,10 +155,32 @@ function startDarwin(emit: Emit, intervalMs: number, addCleanup: (fn: () => void
       .catch(() => {})
   }
 
+  // Fallback must start at most once, and never after stop: cleanup kills
+  // macmon, whose exit event would otherwise register a polling interval
+  // after the cleanup loop has already run (leaked forever in the host).
+  let fallbackStarted = false
+  const startFallbackOnce = () => {
+    if (fallbackStarted || isStopped()) return
+    fallbackStarted = true
+    // Drop stale macmon fields (temps/fans/power) so fallback doesn't present
+    // them as current; keep identity/process data that fallback also refreshes.
+    latest = {
+      ...emptySnapshot("top/vm_stat"),
+      cpuModel: latest.cpuModel,
+      topProcesses: latest.topProcesses,
+    }
+    macmonSpawned = false
+    startFallback()
+  }
+
   const macmon = executable("macmon")
   if (macmon) {
+    macmonSpawned = true
     const child = spawn(macmon, ["pipe", "-i", String(intervalMs)], { stdio: ["ignore", "pipe", "pipe"] })
     addCleanup(() => {
+      // Detach before killing so our own kill doesn't trigger fallback.
+      child.removeAllListeners("exit")
+      child.removeAllListeners("error")
       try {
         child.kill()
       } catch {}
@@ -164,27 +194,19 @@ function startDarwin(emit: Emit, intervalMs: number, addCleanup: (fn: () => void
         buf = buf.slice(idx + 1)
         if (!line) continue
         const parsed = parseMacmonLine(line)
-        if (parsed) {
-          macmonLive = true
-          merge(parsed)
-        }
+        if (parsed) merge(parsed, true)
       }
     })
     child.stderr?.on("data", () => {})
-    child.on("error", () => {
-      // macmon vanished mid-run: fall back to interval polling below.
-      startFallback()
-    })
-    child.on("exit", () => {
-      startFallback()
-    })
+    child.on("error", startFallbackOnce)
+    child.on("exit", startFallbackOnce)
     pollGpu()
     const t = setInterval(pollGpu, Math.max(intervalMs, 2000))
     addCleanup(() => clearInterval(t))
     return
   }
 
-  startFallback()
+  startFallbackOnce()
 
   function startFallback() {
     // No macmon: top(2 samplesurvives boot-average trap) + vm_stat + ioreg.
@@ -217,7 +239,7 @@ function startDarwin(emit: Emit, intervalMs: number, addCleanup: (fn: () => void
         if (Object.keys(patch).length <= 1) {
           merge({ ...latest, source: "fallback", error: "No metrics source available (install macmon: brew install macmon)" })
         } else {
-          merge(patch)
+          merge(patch, true)
         }
         pollGpu()
       } catch {
@@ -269,6 +291,13 @@ function startLinux(emit: Emit, intervalMs: number, addCleanup: (fn: () => void)
           } catch {}
         }
       } catch {}
+      try {
+        const psBin = executable("ps")
+        if (psBin) {
+          const psOut = await execFileText(psBin, ["-Ao", "pid=,pcpu=,pmem=,comm="], 4000)
+          patch.topProcesses = parsePsTop(psOut)
+        }
+      } catch {}
       const smi = executable("nvidia-smi")
       if (smi) {
         try {
@@ -277,14 +306,13 @@ function startLinux(emit: Emit, intervalMs: number, addCleanup: (fn: () => void)
             ["--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
             4000,
           )
-          Object.assign(patch, parseNvidiaSmi(out))
-          if (patch.gpuTempC === undefined && patch.cpuTempC !== undefined) {
-            // leave gpu temp absent; UI shows --
-          }
+          const gpuPatch = parseNvidiaSmi(out)
+          delete gpuPatch.source // keep "procfs" as the snapshot source
+          Object.assign(patch, gpuPatch)
         } catch {}
       }
       latest = mergeSnapshot(latest, patch)
-      emit(latest)
+      emit(latest, true)
     } finally {
       busy = false
     }

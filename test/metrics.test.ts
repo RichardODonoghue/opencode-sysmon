@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test"
 import {
   bar,
   cpuPctFromProcStat,
+  emptySnapshot,
   formatBytes,
+  mergeSnapshot,
   parseIoregGpu,
   parseMacmonLine,
   parseMeminfo,
@@ -13,6 +15,7 @@ import {
   parseVmStat,
   sparkline,
 } from "../src/metrics.ts"
+import { startPolling } from "../src/poller.ts"
 
 // Trimmed real captures from an Apple M5 Pro (macOS) + synthetic Linux samples.
 const MACMON_LINE = JSON.stringify({
@@ -81,10 +84,56 @@ describe("parseTop", () => {
 })
 
 describe("parseVmStat", () => {
-  test("used = total - free - speculative", () => {
-    const text = ["Pages free: 100.", "Pages speculative: 50.", "Pages active: 900.", "Pages inactive: 800.", "Pages wired down: 200."].join("\n")
-    const s = parseVmStat(text, 16384, (100 + 50 + 900 + 800 + 200) * 16384)
-    expect(s.memUsedBytes).toBe((900 + 800 + 200) * 16384)
+  const text = [
+    "Pages free: 100.",
+    "Pages speculative: 50.",
+    "Pages active: 900.",
+    "Pages inactive: 800.",
+    "Pages wired down: 200.",
+    "Pages occupied by compressor: 300.",
+  ].join("\n")
+  test("used = active + wired + compressor (inactive cache excluded), with total", () => {
+    const s = parseVmStat(text, 16384, (100 + 50 + 900 + 800 + 200 + 300) * 16384)
+    expect(s.memTotalBytes).toBe(2350 * 16384)
+    expect(s.memUsedBytes).toBe((900 + 200 + 300) * 16384)
+  })
+  test("without total, total is reconstructed from parts", () => {
+    const s = parseVmStat(text, 16384)
+    expect(s.memUsedBytes).toBe(1400 * 16384)
+    expect(s.memTotalBytes).toBe(2350 * 16384)
+  })
+})
+
+describe("mergeSnapshot", () => {
+  test("auxiliary patch does not clear a prior error", () => {
+    const base = { ...emptySnapshot("fallback"), error: "no source" }
+    const out = mergeSnapshot(base, { topProcesses: [{ pid: 1, cmd: "x", cpuPct: 1, memPct: 1 }] })
+    expect(out.error).toBe("no source")
+    expect(out.topProcesses).toHaveLength(1)
+  })
+  test("fresh headline metric clears prior error", () => {
+    const base = { ...emptySnapshot("fallback"), error: "no source" }
+    expect(mergeSnapshot(base, { cpuPct: 10 }).error).toBeUndefined()
+  })
+  test("empty arrays do not overwrite existing arrays; undefined fields skipped", () => {
+    const base = { ...emptySnapshot("macmon"), fans: [{ name: "fan0", rpm: 1000 }] }
+    const out = mergeSnapshot(base, { fans: [], cpuTempC: undefined })
+    expect(out.fans).toHaveLength(1)
+    expect(out.cpuTempC).toBeUndefined()
+  })
+})
+
+describe("startPolling (unsupported platform)", () => {
+  test("emits one non-primary error snapshot; stop is idempotent", () => {
+    const seen: Array<{ source: string; primary: boolean; error?: string }> = []
+    const stop = startPolling((snap, primary) => seen.push({ source: snap.source, primary, error: snap.error }), {
+      platform: "unsupported-test",
+    })
+    stop()
+    stop()
+    expect(seen).toHaveLength(1)
+    expect(seen[0].primary).toBe(false)
+    expect(seen[0].error).toContain("Unsupported platform")
   })
 })
 
@@ -95,6 +144,12 @@ describe("linux parsers", () => {
     expect(s.gpuMemUsedBytes).toBe(6144 * 1024 * 1024)
     expect(s.gpuMemTotalBytes).toBe(12288 * 1024 * 1024)
     expect(s.gpuTempC).toBe(71)
+  })
+  test("nvidia-smi non-numeric fields become undefined, never NaN", () => {
+    const s = parseNvidiaSmi("foo, N/A, bar, baz")
+    expect(s.gpuPct).toBeUndefined()
+    expect(s.gpuMemUsedBytes).toBeUndefined()
+    expect(s.gpuTempC).toBeUndefined()
   })
   test("/proc/stat diff", () => {
     const a = parseProcStat("cpu  100 0 100 800 0 0 0 0 0 0")!

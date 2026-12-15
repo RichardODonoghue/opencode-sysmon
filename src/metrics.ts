@@ -43,7 +43,6 @@ export interface Snapshot {
   cores: CoreInfo[]
   topProcesses: ProcessInfo[]
   cpuModel?: string
-  gpuModel?: string
   error?: string
 }
 
@@ -51,7 +50,11 @@ export function emptySnapshot(source: string): Snapshot {
   return { ts: Date.now(), source, fans: [], cores: [], topProcesses: [] }
 }
 
-/** Merge `patch` into `base`, skipping undefined fields (except arrays when non-empty). */
+/**
+ * Merge `patch` into `base`, skipping undefined fields (except arrays when non-empty).
+ * A prior error is cleared only by a patch carrying fresh headline metrics —
+ * auxiliary merges (ps, ioreg memory, sysctl) must not clear it spuriously.
+ */
 export function mergeSnapshot(base: Snapshot, patch: Partial<Snapshot>): Snapshot {
   const out: Snapshot = { ...base, ts: patch.ts ?? Date.now() }
   for (const [k, v] of Object.entries(patch)) {
@@ -59,7 +62,9 @@ export function mergeSnapshot(base: Snapshot, patch: Partial<Snapshot>): Snapsho
       ;(out as unknown as Record<string, unknown>)[k] = v
     }
   }
-  if (patch.error === undefined) delete out.error
+  const hasFreshMetric =
+    patch.cpuPct !== undefined || patch.memUsedBytes !== undefined || patch.gpuPct !== undefined
+  if (patch.error === undefined && hasFreshMetric) delete out.error
   return out
 }
 
@@ -149,13 +154,8 @@ export function parseIoregGpu(text: string): Partial<Snapshot> {
   if (device !== undefined) out.gpuPct = clamp(device, 0, 100)
   const inUse = grab("In use system memory")
   if (inUse !== undefined) out.gpuMemUsedBytes = inUse
-  const alloc = grab("Alloc system memory")
-  if (alloc !== undefined && inUse !== undefined) {
-    // Unified memory: "total" for the GPU is shared RAM; expose alloc as used-ish
-    // upper bound only when no better total exists. Keep total undefined on
-    // Apple Silicon so UI shows used bytes without a fake capacity bar.
-    void alloc
-  }
+  // No total: Apple Silicon GPU memory is unified/shared RAM, so the UI shows
+  // used bytes without a fake capacity.
   return out
 }
 
@@ -206,17 +206,21 @@ export function parseVmStat(
   const wired = pages("Pages wired down")
   const compressor = pages("Pages occupied by compressor")
   if (free !== undefined && pageSize > 0) {
-    // Available ≈ free + speculative (+ inactive file cache is reusable too,
-    // but Activity Monitor counts inactive as available-ish; keep the
-    // conservative top-style used = total - free - speculative).
-    const availBytes = (free + spec) * pageSize
+    // Used ≈ active + wired + compressor, excluding free/speculative and the
+    // inactive file cache (reclaimable) — aligns with Activity Monitor and
+    // macmon's ram_usage rather than top's PhysMem (which counts inactive).
+    const usedFromParts =
+      active !== undefined && wired !== undefined
+        ? (active + wired + (compressor ?? 0)) * pageSize
+        : undefined
     if (totalBytes) {
       out.memTotalBytes = totalBytes
-      out.memUsedBytes = Math.max(0, totalBytes - availBytes)
-    } else if (active !== undefined && wired !== undefined) {
-      const usedPages = active + wired + (compressor ?? 0)
-      out.memUsedBytes = usedPages * pageSize
-      if (inactive !== undefined) out.memTotalBytes = (usedPages + inactive) * pageSize
+      out.memUsedBytes =
+        usedFromParts ??
+        Math.max(0, totalBytes - (free + spec + (inactive ?? 0)) * pageSize)
+    } else if (usedFromParts !== undefined) {
+      out.memUsedBytes = usedFromParts
+      if (inactive !== undefined) out.memTotalBytes = usedFromParts + (free + spec + inactive) * pageSize
     }
   }
   return out
@@ -228,7 +232,11 @@ export function parseNvidiaSmi(text: string): Partial<Snapshot> {
   if (!line) return {}
   const parts = line.split(",").map((p) => p.trim())
   const out: Partial<Snapshot> = { source: "nvidia-smi" }
-  const n = (i: number) => (parts[i] && parts[i] !== "N/A" ? Number(parts[i]) : undefined)
+  const n = (i: number) => {
+    if (!parts[i] || parts[i] === "N/A") return undefined
+    const v = Number(parts[i])
+    return Number.isFinite(v) ? v : undefined
+  }
   if (n(0) !== undefined) out.gpuPct = clamp(n(0)!, 0, 100)
   if (n(1) !== undefined) out.gpuMemUsedBytes = n(1)! * UNIT * UNIT
   if (n(2) !== undefined) out.gpuMemTotalBytes = n(2)! * UNIT * UNIT
